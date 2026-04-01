@@ -53,11 +53,13 @@ import re
 import subprocess
 import sys
 import time
+import types
 import warnings
 from pathlib import Path
 
 import pandas as pd
 import torch
+import torch.nn as nn
 from torch.utils.mobile_optimizer import optimize_for_mobile
 
 FILE = Path(__file__).resolve()
@@ -110,7 +112,8 @@ def export_formats():
         ['TensorFlow Lite', 'tflite', '.tflite', True, False],
         ['TensorFlow Edge TPU', 'edgetpu', '_edgetpu.tflite', False, False],
         ['TensorFlow.js', 'tfjs', '_web_model', False, False],
-        ['PaddlePaddle', 'paddle', '_paddle_model', True, True], ]
+        ['PaddlePaddle', 'paddle', '_paddle_model', True, True],
+        ['MTK TensorFlow Lite', 'mtk_tflite', '_mtk.tflite', True, True], ]
     return pd.DataFrame(x, columns=['Format', 'Argument', 'Suffix', 'CPU', 'GPU'])
 
 
@@ -138,6 +141,46 @@ def export_torchscript(model, im, file, optimize, prefix=colorstr('TorchScript:'
     LOGGER.info(f'\n{prefix} starting export with torch {torch.__version__}...')
     f = file.with_suffix('.torchscript')
 
+    def detect_forward_v5(self, x):
+        """YOLOv5 anchor-based: run output convs only, no post-process."""
+        for i in range(self.nl):
+            x[i] = self.m[i](x[i])
+        return x
+
+    def detect_forward_v8(self, x):
+        """YOLOv8 anchor-free: run cv2/cv3 convs only, avoid inplace list/buffer updates."""
+        outputs = []
+        for i in range(self.nl):
+            outputs.append(torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1))
+        return outputs
+
+    # model.model[-1] is the Detect module
+    detect = model.model[-1]
+    if hasattr(detect, 'm'):
+        # YOLOv5 anchor-based Detect
+        detect.forward = types.MethodType(detect_forward_v5, detect)
+    elif hasattr(detect, 'cv2') and hasattr(detect, 'cv3'):
+        # YOLOv8 anchor-free Detect
+        detect.forward = types.MethodType(detect_forward_v8, detect)
+
+    # Decompose nn.SiLU into x * sigmoid(x) so TorchScript records two separate ops
+    # (aten::sigmoid + aten::mul) instead of a single fused SiLU op.
+    # MTK converter will then map these to standard TFLite SIGMOID + MUL built-in ops.
+    from torch.nn import functional as F
+
+    class _SiLUDecomposed(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * F.sigmoid(x)
+
+    def _replace_silu(module):
+        for name, child in module.named_children():
+            if isinstance(child, nn.SiLU):
+                setattr(module, name, _SiLUDecomposed())
+            else:
+                _replace_silu(child)
+
+    _replace_silu(model)
+
     ts = torch.jit.trace(model, im, strict=False)
     d = {'shape': im.shape, 'stride': int(max(model.stride)), 'names': model.names}
     extra_files = {'config.txt': json.dumps(d)}  # torch._C.ExtraFilesMap()
@@ -146,7 +189,6 @@ def export_torchscript(model, im, file, optimize, prefix=colorstr('TorchScript:'
     else:
         ts.save(str(f), _extra_files=extra_files)
     return f, None
-
 
 @try_export
 def export_onnx(model, im, file, opset, dynamic, simplify, prefix=colorstr('ONNX:')):
@@ -725,7 +767,8 @@ def run(
     fmts = tuple(export_formats()['Argument'][1:])  # --include arguments
     flags = [x in include for x in fmts]
     assert sum(flags) == len(include), f'ERROR: Invalid --include {include}, valid --include arguments are {fmts}'
-    jit, onnx, xml, engine, coreml, saved_model, pb, tflite, edgetpu, tfjs, paddle = flags  # export booleans
+    jit, onnx, xml, engine, coreml, saved_model, pb, tflite, edgetpu, tfjs, paddle, mtk_tflite = flags  # export booleans
+
     file = Path(url2file(weights) if str(weights).startswith(('http:/', 'https:/')) else weights)  # PyTorch weights
 
     # Load PyTorch model

@@ -311,6 +311,47 @@ class Concat(nn.Module):
     def forward(self, x):
         return torch.cat(x, self.d)
 
+def post_process(xs):
+    """Post-process operations based on Detect."""
+    na = 3
+    no = 85
+    nc = 80
+    device = xs[0].device
+    dtype = torch.float32
+    stride = torch.tensor([8, 16, 32], dtype=dtype, device=device)
+    torch_1_10 = check_version(torch.__version__, '1.10.0')
+    anchors = torch.tensor([[[ 1.25000,  1.62500],
+                             [ 2.00000,  3.75000],
+                             [ 4.12500,  2.87500]],
+
+                            [[ 1.87500,  3.81250],
+                             [ 3.87500,  2.81250],
+                             [ 3.68750,  7.43750]],
+
+                            [[ 3.62500,  2.81250],
+                             [ 4.87500,  6.18750],
+                             [11.65625, 10.18750]]], dtype=dtype, device=device)
+    z = []
+    for i in range(len(xs)):
+        bs, _, ny, nx = xs[i].shape  # x(bs,255,20,20) to x(bs,3,20,20,85)
+        xs[i] = xs[i].view(bs, na, no, ny, nx).permute(0, 1, 3, 4, 2).contiguous()
+
+        # Detect (boxes only)
+        shape = 1, na, ny, nx, 2  # grid shape
+        y = torch.arange(ny, dtype=dtype, device=device)
+        x = torch.arange(nx, dtype=dtype, device=device)
+        yv, xv = torch.meshgrid(y, x, indexing='ij') if torch_1_10 else torch.meshgrid(y, x)  # torch>=0.7 compatibility
+        grid = torch.stack((xv, yv), 2).expand(shape) - 0.5  # add grid offset, i.e. y = 2.0 * x - 0.5
+        anchor_grid = (anchors[i] * stride[i]).view((1, na, 1, 1, 2)).expand(shape)
+        xy, wh, conf = xs[i].sigmoid().split((2, 2, nc + 1), 4)
+        xy = (xy * 2 + grid) * stride[i]  # xy
+        wh = (wh * 2) ** 2 * anchor_grid  # wh
+        y = torch.cat((xy, wh, conf), 4)
+
+        z.append(y.view(bs, na * nx * ny, no))
+
+    return (torch.cat(z, 1), xs)
+
 
 class DetectMultiBackend(nn.Module):
     # YOLOv5 MultiBackend class for python inference on various backends
@@ -328,11 +369,13 @@ class DetectMultiBackend(nn.Module):
         #   TensorFlow Lite:                *.tflite
         #   TensorFlow Edge TPU:            *_edgetpu.tflite
         #   PaddlePaddle:                   *_paddle_model
+        #   MTK TensorFlow Lite:            *_mtk.tflite
+
         from models.experimental import attempt_download, attempt_load  # scoped to avoid circular import
 
         super().__init__()
         w = str(weights[0] if isinstance(weights, list) else weights)
-        pt, jit, onnx, xml, engine, coreml, saved_model, pb, tflite, edgetpu, tfjs, paddle, triton = self._model_type(w)
+        pt, jit, onnx, xml, engine, coreml, saved_model, pb, tflite, edgetpu, tfjs, paddle, mtk_tflite, triton = self._model_type(w)
         fp16 &= pt or jit or onnx or engine or triton  # FP16
         nhwc = coreml or saved_model or pb or tflite or edgetpu  # BHWC formats (vs torch BCWH)
         stride = 32  # default stride
@@ -357,6 +400,10 @@ class DetectMultiBackend(nn.Module):
                                    int(k) if k.isdigit() else k: v
                                    for k, v in d.items()})
                 stride, names = int(d['stride']), d['names']
+        elif mtk_tflite:  # MTK TFLite
+            import mtk_converter
+            LOGGER.info(f'Loading {w} for MTK TFLite inference...')
+            executor = mtk_converter.TFLiteExecutor(w)
         elif dnn:  # ONNX OpenCV DNN
             LOGGER.info(f'Loading {w} for ONNX OpenCV DNN inference...')
             check_requirements('opencv-python>=4.5.4')
@@ -515,6 +562,18 @@ class DetectMultiBackend(nn.Module):
             y = self.model(im, augment=augment, visualize=visualize) if augment or visualize else self.model(im)
         elif self.jit:  # TorchScript
             y = self.model(im)
+            # Post-process
+            y = post_process(y)
+        elif self.mtk_tflite:  # MTK TFLite
+            # TFLiteExecutor requires numpy inputs
+            im = im.cpu().numpy()
+            # Quantize input and dequantize output automatically with quantized tflite, so we can
+            # use float input data directly
+            y = self.executor.run([im], quantize_input=True, dequantize_output=True)
+            # Convert to torch tensor
+            y = [self.from_numpy(x) for x in y]
+            # Post-process
+            y = post_process(y)
         elif self.dnn:  # ONNX OpenCV DNN
             im = im.cpu().numpy()  # torch to numpy
             self.net.setInput(im)
@@ -599,7 +658,7 @@ class DetectMultiBackend(nn.Module):
     @staticmethod
     def _model_type(p='path/to/model.pt'):
         # Return model type from model path, i.e. path='path/to/model.onnx' -> type=onnx
-        # types = [pt, jit, onnx, xml, engine, coreml, saved_model, pb, tflite, edgetpu, tfjs, paddle]
+        # types = [pt, jit, onnx, xml, engine, coreml, saved_model, pb, tflite, edgetpu, tfjs, paddle, mtk_tflite]
         from export import export_formats
         from utils.downloads import is_url
         sf = list(export_formats().Suffix)  # export suffixes
@@ -607,7 +666,7 @@ class DetectMultiBackend(nn.Module):
             check_suffix(p, sf)  # checks
         url = urlparse(p)  # if url may be Triton inference server
         types = [s in Path(p).name for s in sf]
-        types[8] &= not types[9]  # tflite &= not edgetpu
+        types[8] &= not (types[9] | types[12])  # tflite &= not (edgetpu | mtk_tflite)
         triton = not any(types) and all([any(s in url.scheme for s in ['http', 'grpc']), url.netloc])
         return types + [triton]
 
